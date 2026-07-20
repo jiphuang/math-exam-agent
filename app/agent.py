@@ -128,7 +128,7 @@ Always remain professional and present database results clearly to the coordinat
 exam_generator_agent = Agent(
     name="exam_generator_agent",
     model=Gemini(
-        model="gemini-1.5-pro", # Uses Gemini Pro for exact mathematical precision and complex reasoning!
+        model="gemini-flash-latest",
     ),
     instruction="""You are an expert Math Curriculum Generator.
 Your unique specialty is crafting highly-accurate math exam questions, answer keys, and step-by-step explanations for Grades 1 to 5.
