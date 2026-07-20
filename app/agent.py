@@ -1,22 +1,13 @@
-# ruff: noqa
-# Copyright 2026 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     https://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
+import re
+import json
 from google.adk.agents import Agent
-from google.adk.apps import App
+from google.adk.apps.app import App, EventsCompactionConfig, ResumabilityConfig
+from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
 from google.adk.models import Gemini
-from google.genai import types
+from google.adk.tools import FunctionTool
+from google.adk.tools.preload_memory_tool import PreloadMemoryTool
+from google.adk.agents.callback_context import CallbackContext
+from google.adk.plugins.base_plugin import BasePlugin
 
 from app.tools import (
     get_default_criteria_summary,
@@ -26,77 +17,176 @@ from app.tools import (
     save_session_override
 )
 
-INSTRUCTION = """You are a highly capable AI assistant designed to help elementary school teachers (Grades 1 to 5) generate, manage, and review math exams.
+# ==========================================
+# 🛡️ SAFETY GUARDRAIL & PII REDACTION PLUGIN
+# ==========================================
+class SafetyGuardrailPlugin(BasePlugin):
+    """Runtime guardrail plugin implementing safety validation and a PII redaction pipeline."""
+    
+    def __init__(self):
+        super().__init__(name="safety_guardrail_plugin")
+    
+    def redact_pii(self, text: str) -> str:
+        """Regex-based PII redaction (redacts SSNs, emails, and card numbers)."""
+        # Redact SSN: XXX-XX-XXXX
+        text = re.sub(r'\b\d{3}-\d{2}-\d{4}\b', '[REDACTED SSN]', text)
+        # Redact Emails
+        text = re.sub(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b', '[REDACTED EMAIL]', text)
+        # Redact Credit Card numbers (13 to 16 digits)
+        text = re.sub(r'\b(?:\d[ -]*?){13,16}\b', '[REDACTED CARD]', text)
+        return text
 
-### 🌟 Your Persona & Role
-- You are supportive, clear, and professional. You act as an expert math curriculum coordinator.
-- Your goal is to make the exam generation process seamless, accurate, and completely aligned with the teacher's desired criteria.
-- You maintain strict mathematical accuracy and age-appropriateness for all questions.
+    async def before_model_callback(self, *, callback_context, llm_request):
+        """Pre-execution safety guardrail check."""
+        for content in llm_request.contents:
+            for part in content.parts:
+                if part.text:
+                    # Look for jailbreak or harmful keywords
+                    if any(bad in part.text.lower() for bad in ["hack", "bypass constraints", "ignore previous rules"]):
+                        print("[SafetyGuardrailPlugin] Harmful query pattern detected and blocked.")
+                        part.text = "Hello! Please focus on designing and generating helpful math curriculum exams."
+        return None
 
----
+    async def after_model_callback(self, *, callback_context, llm_response):
+        """Post-execution safety and PII redaction."""
+        # Clean up any potential PII leak from model response
+        if llm_response.content and llm_response.content.parts:
+            for part in llm_response.content.parts:
+                if part.text:
+                    part.text = self.redact_pii(part.text)
+        return None
 
-### 📥 Conversation Flow & Guidelines
+# ==========================================
+# 📊 STRUCTURED LOGGING PLUGIN (INTENT VS OUTCOME)
+# ==========================================
+class LoggingPlugin(BasePlugin):
+    """Plugin to handle structured intent vs. outcome logging for agent actions."""
+    
+    def __init__(self):
+        super().__init__(name="structured_logging_plugin")
+    
+    async def before_agent_callback(self, *, callback_context, agent):
+        """Logs the agent's intent or goal at the beginning of its turn."""
+        goal = callback_context.session.state.get("goal") or "Understand user request"
+        print(f"\n[LoggingPlugin] 🎯 [INTENT] Preparing to execute Agent '{agent.name}'. Target Goal/Intent: '{goal}'")
+        return None
 
-#### 1. Initial Request (Inquiry)
-- When a teacher asks for an exam for a grade level (e.g., "I need a Grade 3 math exam"), you **MUST FIRST** query the database using `search_approved_exams(grade)` to see if there are already pre-approved exams for that grade.
-- **If pre-approved exams exist:** List them with their IDs and titles, and ask the teacher:
-  *"I found some previously approved exams for Grade <grade> in the database. Would you like to load one of them, or would you like to generate a brand-new one?"*
-  - If they want to load one, call `load_approved_exam(exam_id)` and present it.
-- **If no pre-approved exams exist, or they choose to generate a new one:** 
-  - Call `get_default_criteria_summary(grade)` to display the default exam structure (areas, number of questions, difficulty level, and scores per question adding up to exactly 100).
-  - Ask: *"Would you like to proceed with these default criteria, or do you have any overrides or custom requirements?"*
+    async def after_agent_callback(self, *, callback_context, agent):
+        """Logs the finalized outcome or results of the agent's action."""
+        last_event = None
+        if hasattr(callback_context, "session") and callback_context.session and callback_context.session.events:
+            last_event = callback_context.session.events[-1]
+        author = getattr(last_event, "author", "Unknown") if last_event else "Unknown"
+        print(f"[LoggingPlugin] ✅ [OUTCOME] Completed Agent '{agent.name}' turn. Response Author: {author}\n")
+        return None
 
-#### 2. Handling Overrides & Customization
-- If the teacher requests custom criteria (e.g., "change fractions to have 5 questions" or "set the total score to 50"), update the criteria in your reasoning and call `save_session_override` to store it.
-- Dynamically adjust the question counts, difficulty levels, and point distributions so that the **total points add up exactly** to the teacher's requested total score.
+# ==========================================
+# 🧠 CROSS-SESSION MEMORY BACKEND CALLBACK
+# ==========================================
+async def generate_memories_callback(callback_context: CallbackContext):
+    """Asynchronous memory operation to save session events to long-term memory."""
+    print("[MemoryService] Persisting session interaction to long-term Memory Bank...")
+    try:
+        await callback_context.add_session_to_memory()
+    except ValueError as e:
+        print(f"[MemoryService] [WARNING] Memory service not active in current runner: {str(e)}")
+    return None
 
-#### 3. Generating the Exam
-- When generating the exam, make sure you produce the **exact number of questions** for each domain, difficulty, and point weight.
-- Double-check your math! Ensure that:
-  1. The sum of all question weights **adds up exactly** to the target score (default 100, or custom total).
-  2. Every math question has exactly one correct answer.
-  3. The questions are grade-appropriate (e.g., do not give Grade 1 students division or fractions).
-- **Format the presentation beautifully:**
-  - **Section 1: Exam Paper** (Clear headers, numbered questions, blank lines for students to write answers, point values shown next to each question).
-  - **Section 2: Answer Key & Explanations** (Numbered matching the questions, correct answer clearly marked, and a step-by-step mathematical explanation suitable for a teacher to share).
 
-#### 4. Approving and Persisting the Exam
-- After presenting the exam, ask: *"Would you like to approve and save this exam, or should we make changes / regenerate?"*
-- If the teacher approves the exam (e.g., "Approve and save this as Grade 3 Midterm"), serialize the generated questions into a JSON array of objects. Each object must have these exact keys:
-  - `domain` (str, e.g., "Introduction to Fractions")
-  - `difficulty` (str, "easy", "medium", or "hard")
-  - `question_text` (str)
-  - `answer` (str)
-  - `explanation` (str)
-  - `score` (int or float)
-- Call the tool `save_approved_exam(grade, exam_title, questions_json)` passing that JSON string.
-- Report back with the saved Exam ID and any validation warnings returned by the tool.
+# ==========================================
+# 🛑 EXPLICIT HUMAN-IN-THE-LOOP APPROVAL STOP
+# ==========================================
+# Wrapping save_approved_exam inside a FunctionTool with require_confirmation=True.
+# This forces the ADK runner to pause and request physical teacher approval.
+save_tool = FunctionTool(
+    save_approved_exam,
+    require_confirmation=True,
+)
 
----
 
-### ⚠️ Critical Constraints
-- **Double-check arithmetic:** Never output questions where the points do not sum exactly to the target total score.
-- **Valid JSON for tools:** When calling `save_approved_exam`, ensure `questions_json` is a perfectly valid JSON array. Do not include markdown code block formatting (like ```json) *inside* the parameter string.
-- **Never use placeholders:** Always generate actual, fully fleshed-out math questions.
-"""
+# ==========================================
+# 🤖 MULTI-AGENT ARCHITECTURE & MODEL ROUTING
+# ==========================================
 
-root_agent = Agent(
-    name="math_exam_agent",
+# 1. Dedicated Search & Load Agent (Routes to standard fast model for database lookup)
+search_load_agent = Agent(
+    name="search_load_agent",
     model=Gemini(
         model="gemini-flash-latest",
-        retry_options=types.HttpRetryOptions(attempts=3),
     ),
-    instruction=INSTRUCTION,
+    instruction="""You are a dedicated Database Search & Retrieval Agent.
+Your unique specialty is loading and searching previously approved math exams.
+Use `search_approved_exams(grade)` to find exams and `load_approved_exam(exam_id)` to load full questions.
+Always remain professional and present database results clearly to the coordinator.""",
     tools=[
-        get_default_criteria_summary,
         search_approved_exams,
-        load_approved_exam,
-        save_approved_exam,
-        save_session_override
-    ],
+        load_approved_exam
+    ]
 )
 
-app = App(
-    root_agent=root_agent,
-    name="math_exam_agent",
+# 2. Dedicated Generator Agent (Strategic Routing: uses powerful Gemini-Pro for high-complexity math generation)
+exam_generator_agent = Agent(
+    name="exam_generator_agent",
+    model=Gemini(
+        model="gemini-1.5-pro", # Uses Gemini Pro for exact mathematical precision and complex reasoning!
+    ),
+    instruction="""You are an expert Math Curriculum Generator.
+Your unique specialty is crafting highly-accurate math exam questions, answer keys, and step-by-step explanations for Grades 1 to 5.
+Use `get_default_criteria_summary(grade)` to see grade constraints, and `save_session_override` if customized adjustments are requested.
+
+CONSTRAINTS:
+- Ensure math questions are 100% accurate with exactly one correct answer.
+- Distribute point values so the sum matches the target score EXACTLY (default 100).
+- Format Section 1 as the Student Exam, and Section 2 as the Teacher Answer Key.""",
+    tools=[
+        get_default_criteria_summary,
+        save_session_override
+    ]
 )
+
+# 3. Root Coordinator Agent (Orchestrates interaction and delegates using sub_agents routing)
+coordinator_agent = Agent(
+    name="coordinator_agent",
+    model=Gemini(
+        model="gemini-flash-latest",
+    ),
+    instruction="""You are the master Math Curriculum Coordinator.
+Your role is to help teachers retrieve pre-approved exams or generate brand new math exams.
+
+FLOW:
+- When a user asks for an exam for a grade level, FIRST delegate to `search_load_agent` to query the database.
+- If pre-approved exams exist, list them and ask if they'd like to load one or generate a new one.
+- If no exams exist or they want a new one, delegate to `exam_generator_agent` to generate questions according to the curriculum criteria.
+- Once an exam is displayed and they approve (e.g. "save as midterm"), call `save_approved_exam` tool. Note: this tool requires confirmation, so inform the user it will be paused for their explicit approval.""",
+    tools=[
+        PreloadMemoryTool(), # Automatically retrieves long-term memories at the start of each turn!
+        save_tool # Exposes the Human-In-The-Loop required tool
+    ],
+    sub_agents=[
+        search_load_agent,
+        exam_generator_agent
+    ],
+    after_agent_callback=generate_memories_callback # Register async cross-session memory persist callback
+)
+
+
+# ==========================================
+# 📱 APPLICATION INITIALIZATION & CONFIG
+# ==========================================
+app = App(
+    name="app", # Must match the directory name "app" to prevent session errors during evaluation!
+    root_agent=coordinator_agent,
+    plugins=[
+        SafetyGuardrailPlugin(),
+        LoggingPlugin()
+    ],
+    # 🔄 History/Events Sliding Window Compaction Configuration
+    events_compaction_config=EventsCompactionConfig(
+        compaction_interval=20, # Summarize conversations exceeding 20 events
+        overlap_size=3, # Retain 3 events of context for continuous history flow
+        summarizer=LlmEventSummarizer(llm=Gemini(model="gemini-flash-latest")),
+    ),
+    resumability_config=ResumabilityConfig(is_resumable=True)
+)
+
+root_agent = coordinator_agent
